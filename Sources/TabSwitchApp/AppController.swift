@@ -5,6 +5,7 @@ final class AppController: HotkeyTapDelegate {
     private let tap = HotkeyTap()
     private let source = AXWindowSource()
     private let panel = SwitcherPanel()
+    private let thumbs = Thumbnailer()
     private let mru = MRUList()
     private lazy var mruTracker = MRUTracker(mru: mru)
 
@@ -26,12 +27,42 @@ final class AppController: HotkeyTapDelegate {
         // globally (system-wide element = default for all elements); a slow
         // app's windows just drop out of that one refresh.
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.2)
+        Thumbnailer.requestAccessIfNeeded()
+        panel.thumbnail = { [thumbs] in thumbs.cached($0) }
         mruTracker.start()
         refresh()
         // shortcut: polls every 1s; switch to AX/NSWorkspace observers if the idle CPU cost matters.
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
         tap.delegate = self
         tap.start()
+        // Test hook: open the switcher for 2 s without a keypress, then cancel.
+        // Trigger: local/peek.sh (posts the distributed notification "local.tabswitch.peek").
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("local.tabswitch.peek"), object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.hotkeyOpen(scope: .allApps, reverse: false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.hotkeyCancel() }
+        }
+        // Test hook: write the current window list to the test log without
+        // showing anything. Trigger: local/dump.sh.
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("local.tabswitch.dump"), object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            let lines = self.windows.map { "  \($0.id.raw) \($0.appName) | \($0.title) | AX \(self.elements[$0.id] != nil)" }
+            testLog("windows (\(lines.count)):\n" + lines.joined(separator: "\n"))
+        }
+        // Test hook: focus a window by CGWindowID, as if picked in the switcher.
+        // Trigger: local/focus.sh <window id>.
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("local.tabswitch.focus"), object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self, let raw = note.object as? String,
+                  let w = self.windows.first(where: { $0.id.raw == raw }) else { return }
+            let t = CFAbsoluteTimeGetCurrent()
+            let ok = Focuser.focus(w.id, pid: w.pid, using: self.elements)
+            testLog(String(format: "focus %@ ok=%d %.1fms", raw, ok ? 1 : 0, (CFAbsoluteTimeGetCurrent() - t) * 1000))
+        }
         NSLog("tab-switch: controller started")
     }
 
@@ -55,6 +86,7 @@ final class AppController: HotkeyTapDelegate {
         guard fresh != windows else { return }
         windows = fresh
         mru.prune(validIDs: fresh.map(\.id))
+        thumbs.prune(validIDs: fresh.map(\.id))
         if session != nil { rebuildState(reverse: false) }
     }
 
@@ -72,6 +104,12 @@ final class AppController: HotkeyTapDelegate {
         lap("frontmostApp")
         rebuildState(reverse: reverse)
         lap("state+render")
+        // Cards show the last capture (or the app icon) at once; fresh captures swap in.
+        if let state {
+            thumbs.refresh(state.windows.map(\.id)) { [weak self] id, image in
+                self?.panel.setThumbnail(image, for: id)
+            }
+        }
         // Cached list may miss a just-opened window; a fresh one re-renders in place.
         // After rebuildState: the panel is already drawn (SwitcherPanel.show flushes).
         refresh()
@@ -115,7 +153,7 @@ final class AppController: HotkeyTapDelegate {
         defer { endSession() }
         guard let state, let selected = state.selected else { return }
         let t = CFAbsoluteTimeGetCurrent()  // DEBUG-LAG
-        Focuser.focus(selected.id, using: elements)
+        Focuser.focus(selected.id, pid: selected.pid, using: elements)
         lagLog(String(format: "focus %.1fms", (CFAbsoluteTimeGetCurrent() - t) * 1000))  // DEBUG-LAG
         mru.recordFocus(selected.id)
     }
@@ -152,4 +190,14 @@ func lagLog(_ msg: @autoclosure () -> String) {
         FileManager.default.createFile(atPath: "/tmp/tab-switch-lag.log", contents: line.data(using: .utf8)); return
     }
     h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); h.closeFile()
+}
+
+/// Test-hook output (NSLog args are redacted). Path: `defaults write local.tabswitch
+/// testLogPath /some/file.log`, default `tab-switch-test.log` in the app's temp directory.
+func testLog(_ msg: String) {
+    let path = UserDefaults.standard.string(forKey: "testLogPath")
+        ?? (NSTemporaryDirectory() as NSString).appendingPathComponent("tab-switch-test.log")
+    let line = "\(Date()) \(msg)\n"
+    if let h = FileHandle(forWritingAtPath: path) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); h.closeFile() }
+    else { FileManager.default.createFile(atPath: path, contents: line.data(using: .utf8)) }
 }

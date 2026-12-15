@@ -54,7 +54,36 @@ final class AXWindowSource {
             elements[info.id] = axWindow
             result.append(info)
         }
+        result += otherSpaceWindows(of: appInfo, known: Set(result.map(\.id)))
         return (result, elements)
+    }
+
+    /// AX only lists windows on the current Space. Windows on other desktops and
+    /// full-screen Spaces come from the window server instead: layer 0, titled
+    /// (titles need Screen Recording), a real size, a member of some Space, and
+    /// ordered in (closed-but-kept windows, like Maccy's settings, are ordered out).
+    /// They have no AX element; Focuser switches to them through SkyLight.
+    private func otherSpaceWindows(of apps: [App], known: Set<WindowID>) -> [WindowInfo] {
+        let byPID = Dictionary(apps.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
+        let info = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        let cid = CGSMainConnectionID()
+        var found: [WindowInfo] = []
+        for w in info {
+            guard (w[kCGWindowLayer as String] as? Int) == 0,
+                  let pid = w[kCGWindowOwnerPID as String] as? Int, let app = byPID[pid_t(pid)],
+                  let number = w[kCGWindowNumber as String] as? Int,
+                  let title = w[kCGWindowName as String] as? String, !title.isEmpty,
+                  (w[kCGWindowAlpha as String] as? Double ?? 0) > 0,
+                  let b = w[kCGWindowBounds as String] as? [String: Double],
+                  (b["Width"] ?? 0) >= 100, (b["Height"] ?? 0) >= 100 else { continue }
+            let id = WindowID(String(number))
+            guard !known.contains(id) else { continue }
+            let spaces = CGSCopySpacesForWindows(cid, 7, [number] as CFArray)?.takeRetainedValue() as? [NSNumber] ?? []
+            guard !spaces.isEmpty, SkyLight.isOrderedIn(CGWindowID(number), cid: cid) else { continue }
+            found.append(WindowInfo(id: id, pid: app.pid, appName: app.name, appBundleID: app.bundleID,
+                                    title: title, isMinimized: false))
+        }
+        return found
     }
 
     private func windows(of app: App) -> [(WindowInfo, AXUIElement)] {

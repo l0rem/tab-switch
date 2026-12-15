@@ -1,31 +1,48 @@
 import AppKit
 import TabSwitchCore
 
+/// Horizontal strip of window cards: a thumbnail (app icon until a capture
+/// arrives), with the app icon and window title underneath. Wraps into more
+/// rows when the cards don't fit the screen width.
 final class SwitcherPanel {
-    private typealias Row = (row: NSView, icon: NSImageView, label: NSTextField)
+    private struct Card {
+        let card: NSView
+        let thumb: NSImageView
+        let icon: NSImageView
+        let label: NSTextField
+    }
 
     /// One panel per screen, so the switcher is visible wherever the user is looking.
     /// Panels stay ordered in at alpha 0 between sessions: showing is then an
     /// alpha change, not a window-server order-in on every screen.
     private var panels: [NSPanel] = []
-    /// Row views per panel, kept so Tab only moves the highlight instead of rebuilding every screen's views.
-    private var rows: [[Row]] = []
+    /// Card views per panel, kept so Tab only moves the highlight instead of rebuilding every screen's views.
+    private var cards: [[Card]] = []
     private var shownWindows: [WindowInfo] = []
     private var isShown = false
     /// App icons by pid: NSRunningApplication.icon is slow to fetch on every open.
     private var iconCache: [pid_t: NSImage] = [:]
 
-    private let rowHeight: CGFloat = 28
-    private let width: CGFloat = 420
+    /// Thumbnail source; cards show its cached image, if any, when built.
+    var thumbnail: (WindowID) -> NSImage? = { _ in nil }
+
+    private let thumbSize = NSSize(width: 220, height: 138)
+    private let pad: CGFloat = 8        // inside a card
+    private let gap: CGFloat = 6        // between cards
+    private let margin: CGFloat = 14    // panel edge
+    private let labelHeight: CGFloat = 18
+    private var cardSize: NSSize {
+        NSSize(width: thumbSize.width + 2 * pad, height: thumbSize.height + labelHeight + 3 * pad)
+    }
 
     /// Show the panel for `windows` with `selectedIndex` highlighted.
     /// Safe to call repeatedly to update the highlight.
     func show(windows: [WindowInfo], selectedIndex: Int) {
         let screens = Self.targetScreens()
-        if windows != shownWindows || rows.count != screens.count {
+        if windows != shownWindows || cards.count != screens.count {
             update(windows: windows, screens: screens)
         }
-        rows.forEach { highlight($0, selectedIndex: selectedIndex) }
+        cards.forEach { highlight($0, selectedIndex: selectedIndex) }
         if !isShown {
             for (panel, screen) in zip(panels, screens) {
                 center(panel, on: screen)
@@ -44,8 +61,17 @@ final class SwitcherPanel {
         isShown = false
     }
 
-    /// Put `windows` into every screen's panel. Same row count: refill the
-    /// existing rows in place. Otherwise rebuild the content views.
+    /// A fresh thumbnail for `id`: swap it into the visible cards.
+    func setThumbnail(_ image: NSImage, for id: WindowID) {
+        guard let i = shownWindows.firstIndex(where: { $0.id == id }) else { return }
+        for panelCards in cards where i < panelCards.count {
+            panelCards[i].thumb.image = image
+            panelCards[i].thumb.imageScaling = .scaleProportionallyUpOrDown
+        }
+    }
+
+    /// Put `windows` into every screen's panel. Same card count: refill the
+    /// existing cards in place. Otherwise rebuild the content views.
     private func update(windows: [WindowInfo], screens: [NSScreen]) {
         while panels.count < screens.count {
             let panel = makePanel()
@@ -55,22 +81,20 @@ final class SwitcherPanel {
         while panels.count > screens.count { panels.removeLast().orderOut(nil) }
 
         let icons = windows.map(icon(for:))
-        if rows.count == screens.count, rows.allSatisfy({ $0.count == windows.count }) {
-            for panelRows in rows {
-                // Touch only rows that changed: each assignment invalidates and redraws.
-                for (i, r) in panelRows.enumerated() where i >= shownWindows.count || shownWindows[i] != windows[i] {
-                    r.icon.image = icons[i]
-                    r.label.stringValue = Self.text(windows[i])
+        if cards.count == screens.count, cards.allSatisfy({ $0.count == windows.count }) {
+            for panelCards in cards {
+                // Touch only cards that changed: each assignment invalidates and redraws.
+                for (i, c) in panelCards.enumerated() where i >= shownWindows.count || shownWindows[i] != windows[i] {
+                    fill(c, window: windows[i], icon: icons[i])
                 }
             }
         } else {
-            let height = max(rowHeight, CGFloat(windows.count) * rowHeight) + 16
-            rows = []
+            cards = []
             for (panel, screen) in zip(panels, screens) {
                 // An NSView can only live in one window, so each panel gets its own content.
-                let (content, panelRows) = makeContent(windows: windows, icons: icons, height: height)
-                rows.append(panelRows)
-                panel.setContentSize(NSSize(width: width, height: height))
+                let (content, panelCards) = makeContent(windows: windows, icons: icons, screen: screen)
+                cards.append(panelCards)
+                panel.setContentSize(content.frame.size)
                 panel.contentView = content
                 center(panel, on: screen)
             }
@@ -78,11 +102,24 @@ final class SwitcherPanel {
         shownWindows = windows
     }
 
-    private func highlight(_ panelRows: [Row], selectedIndex: Int) {
-        for (i, r) in panelRows.enumerated() {
+    private func fill(_ c: Card, window: WindowInfo, icon: NSImage?) {
+        c.icon.image = icon
+        c.label.stringValue = Self.text(window)
+        if let image = thumbnail(window.id) {
+            c.thumb.image = image
+            c.thumb.imageScaling = .scaleProportionallyUpOrDown
+        } else {
+            c.thumb.image = icon  // placeholder until a capture arrives
+            c.thumb.imageScaling = .scaleProportionallyDown
+        }
+        c.thumb.alphaValue = window.isMinimized ? 0.5 : 1
+    }
+
+    private func highlight(_ panelCards: [Card], selectedIndex: Int) {
+        for (i, c) in panelCards.enumerated() {
             let selected = i == selectedIndex
-            r.row.layer?.backgroundColor = selected ? NSColor.selectedContentBackgroundColor.cgColor : nil
-            r.label.textColor = selected ? .selectedMenuItemTextColor : .labelColor
+            c.card.layer?.backgroundColor = selected ? NSColor.selectedContentBackgroundColor.cgColor : nil
+            c.label.textColor = selected ? .selectedMenuItemTextColor : .labelColor
         }
     }
 
@@ -100,34 +137,52 @@ final class SwitcherPanel {
         return NSScreen.main.map { [$0] } ?? Array(NSScreen.screens.prefix(1))
     }
 
-    private static func text(_ w: WindowInfo) -> String { "\(w.appName) — \(w.title)" }
+    private static func text(_ w: WindowInfo) -> String { w.title.isEmpty ? w.appName : w.title }
 
-    private func makeContent(windows: [WindowInfo], icons: [NSImage?], height: CGFloat) -> (NSView, [Row]) {
-        var panelRows: [Row] = []
-        let content = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+    private func makeContent(windows: [WindowInfo], icons: [NSImage?], screen: NSScreen) -> (NSView, [Card]) {
+        let card = cardSize
+        let maxWidth = screen.visibleFrame.width * 0.92 - 2 * margin
+        let columns = max(1, min(windows.count, Int((maxWidth + gap) / (card.width + gap))))
+        let rows = max(1, (windows.count + columns - 1) / columns)
+        let width = CGFloat(columns) * card.width + CGFloat(columns - 1) * gap + 2 * margin
+        let height = CGFloat(rows) * card.height + CGFloat(rows - 1) * gap + 2 * margin
+
+        let content = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        content.material = .hudWindow
+        content.blendingMode = .behindWindow
+        content.state = .active
         content.wantsLayer = true
-        content.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.95).cgColor
-        content.layer?.cornerRadius = 10
+        content.layer?.cornerRadius = 16
+        content.layer?.masksToBounds = true
 
+        var panelCards: [Card] = []
         for (i, w) in windows.enumerated() {
-            let y = height - 8 - CGFloat(i + 1) * rowHeight
-            let row = NSView(frame: NSRect(x: 8, y: y, width: width - 16, height: rowHeight))
-            row.wantsLayer = true
-            row.layer?.cornerRadius = 6
+            let col = i % columns, row = i / columns
+            let x = margin + CGFloat(col) * (card.width + gap)
+            let y = height - margin - CGFloat(row + 1) * card.height - CGFloat(row) * gap
+            let view = NSView(frame: NSRect(x: x, y: y, width: card.width, height: card.height))
+            view.wantsLayer = true
+            view.layer?.cornerRadius = 10
 
-            let icon = NSImageView(frame: NSRect(x: 6, y: 4, width: 20, height: 20))
-            icon.image = icons[i]
-            row.addSubview(icon)
+            let thumb = NSImageView(frame: NSRect(x: pad, y: 2 * pad + labelHeight, width: thumbSize.width, height: thumbSize.height))
+            thumb.imageAlignment = .alignCenter
+            view.addSubview(thumb)
 
-            let label = NSTextField(labelWithString: Self.text(w))
-            label.frame = NSRect(x: 34, y: 4, width: width - 16 - 40, height: 20)
+            let icon = NSImageView(frame: NSRect(x: pad, y: pad, width: labelHeight, height: labelHeight))
+            view.addSubview(icon)
+
+            let label = NSTextField(labelWithString: "")
+            label.frame = NSRect(x: pad + labelHeight + 6, y: pad, width: thumbSize.width - labelHeight - 6, height: labelHeight)
             label.lineBreakMode = .byTruncatingTail
-            row.addSubview(label)
+            label.font = .systemFont(ofSize: 12, weight: .medium)
+            view.addSubview(label)
 
-            content.addSubview(row)
-            panelRows.append((row, icon, label))
+            content.addSubview(view)
+            let c = Card(card: view, thumb: thumb, icon: icon, label: label)
+            fill(c, window: w, icon: icons[i])
+            panelCards.append(c)
         }
-        return (content, panelRows)
+        return (content, panelCards)
     }
 
     private func makePanel() -> NSPanel {

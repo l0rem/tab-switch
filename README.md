@@ -1,5 +1,15 @@
 <sub>Built with AI — code, tests, design spec, and this README were written by Claude (Anthropic's Claude Code).</sub>
 
+> **This is a fork** of [Zappendusta/tab-switch](https://github.com/Zappendusta/tab-switch) (MIT), branch `local`. Changes:
+>
+> - **Window previews:** horizontal cards with a live thumbnail (ScreenCaptureKit), app icon and title, instead of the text list. Needs Screen Recording; without it the cards show app icons.
+> - **All Spaces:** windows on other desktops and full-screen Spaces are listed too (window server list; Accessibility only sees the current Space).
+> - **Switches Spaces:** picking such a window jumps to its Space and focuses it (SkyLight front process + AX raise, the approach AltTab uses).
+> - **No ghost windows:** closed windows that apps keep alive in the background are skipped.
+> - `local/install.sh` (build, sign, install, LaunchAgent) and test hooks `local/peek.sh`, `local/focus.sh`, `local/dump.sh`. Requires macOS 14+.
+>
+> Details: [AGENTS.md](AGENTS.md). Everything below is the upstream README.
+
 # tab-switch — a free, open-source macOS window switcher (AltTab alternative)
 
 **tab-switch** is a free, open-source macOS window switcher. It replaces the native
