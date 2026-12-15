@@ -23,21 +23,22 @@ final class AXWindowSource {
     /// Returns all standard, titled windows of `running` apps, plus the live
     /// `WindowID → AXUIElement` map that `Focuser` needs. Slow (AX IPC, up to
     /// the messaging timeout per app): call off the main thread.
-    func enumerate(_ running: [App]) -> (windows: [WindowInfo], elements: [WindowID: AXUIElement]) {
+    /// Windows centred on a rect in `excluded` (ExcludedDisplays.bounds) are left out.
+    func enumerate(_ running: [App], excluded: [CGRect] = []) -> (windows: [WindowInfo], elements: [WindowID: AXUIElement]) {
         var elements: [WindowID: AXUIElement] = [:]
         var result: [WindowInfo] = []
+        // One window-server snapshot (all windows, every Space) serves the accessory-app check,
+        // the other-Space windows and the excluded-display filter.
+        let info = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
 
         // Some apps (Steam/CEF) host their real windows in an .accessory helper
         // process. Include accessory apps only when CGWindowList says they own a
         // layer-0 window — AX-querying all ~60 accessory apps costs ~800ms.
-        let windowOwnerPIDs: Set<pid_t> = {
-            let info = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-            return Set(info.compactMap { w -> pid_t? in
-                guard (w[kCGWindowLayer as String] as? Int) == 0,
-                      let pid = w[kCGWindowOwnerPID as String] as? Int else { return nil }
-                return pid_t(pid)
-            })
-        }()
+        let windowOwnerPIDs = Set(info.compactMap { w -> pid_t? in
+            guard (w[kCGWindowLayer as String] as? Int) == 0,
+                  let pid = w[kCGWindowOwnerPID as String] as? Int else { return nil }
+            return pid_t(pid)
+        })
 
         let appInfo = running.filter { $0.isRegular || ($0.isAccessory && windowOwnerPIDs.contains($0.pid)) }
 
@@ -54,7 +55,17 @@ final class AXWindowSource {
             elements[info.id] = axWindow
             result.append(info)
         }
-        result += otherSpaceWindows(of: appInfo, known: Set(result.map(\.id)))
+        result += otherSpaceWindows(of: appInfo, known: Set(result.map(\.id)), info: info)
+        if !excluded.isEmpty {
+            let hidden = Set(info.compactMap { w -> WindowID? in
+                guard let number = w[kCGWindowNumber as String] as? Int,
+                      let b = w[kCGWindowBounds as String] as? [String: Double] else { return nil }
+                let center = CGPoint(x: (b["X"] ?? 0) + (b["Width"] ?? 0) / 2, y: (b["Y"] ?? 0) + (b["Height"] ?? 0) / 2)
+                return excluded.contains { $0.contains(center) } ? WindowID(String(number)) : nil
+            })
+            result.removeAll { hidden.contains($0.id) }
+            elements = elements.filter { !hidden.contains($0.key) }
+        }
         return (result, elements)
     }
 
@@ -63,9 +74,8 @@ final class AXWindowSource {
     /// (titles need Screen Recording), a real size, a member of some Space, and
     /// ordered in (closed-but-kept windows, like Maccy's settings, are ordered out).
     /// They have no AX element; Focuser switches to them through SkyLight.
-    private func otherSpaceWindows(of apps: [App], known: Set<WindowID>) -> [WindowInfo] {
+    private func otherSpaceWindows(of apps: [App], known: Set<WindowID>, info: [[String: Any]]) -> [WindowInfo] {
         let byPID = Dictionary(apps.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
-        let info = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         let cid = CGSMainConnectionID()
         var found: [WindowInfo] = []
         for w in info {

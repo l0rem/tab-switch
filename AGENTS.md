@@ -13,6 +13,7 @@ Fork of [Zappendusta/tab-switch](https://github.com/Zappendusta/tab-switch) (MIT
 | `Focuser.swift` | AX raise for current-Space windows (upstream); other-Space path (fork) | both |
 | `SwitcherPanel.swift` | Horizontal thumbnail cards (rewritten; upstream is a text list) | fork |
 | `Thumbnailer.swift` | ScreenCaptureKit captures, cache per window | fork |
+| `ExcludedDisplays.swift` | Displays to ignore (`excludedDisplays` default) | fork |
 | `AppController.swift` | Wiring, 1 s background refresh, test hooks (`peek`, `focus`, `dump`) | both |
 | `local/` | `install.sh`, `peek.sh`, `focus.sh`, `dump.sh` | fork |
 
@@ -24,6 +25,7 @@ About 330 of the ~1,125 lines in `Sources/` come from the fork.
 2. **Other Spaces:** AX only sees the current Space, so windows on other desktops and full-screen Spaces come from `CGWindowListCopyWindowInfo` + `CGSCopySpacesForWindows`: layer 0, titled (titles need Screen Recording), at least 100×100, member of a Space, not already found by AX. They can't be captured while on another Space (ScreenCaptureKit error -3811), so they show their last preview or the app icon.
 3. **Space switching:** focusing an other-Space window = SkyLight `_SLPSSetFrontProcessWithOptions` (mode 0x200) + two `SLPSPostEventRecordTo` key-window events + AX raise through an element from `_AXUIElementCreateWithRemoteToken` (token: pid, 0, `0x636f636f`, element id 0..<2000, matched by CGWindowID; ~2–7 ms). The same approach AltTab uses. Without the AX raise, keyboard focus moves but the screen stays on the old Space. If no element is found it falls back to `NSRunningApplication.activate`.
 4. **Ghost windows:** other-Space windows must be ordered in (`SLSWindowIsOrderedIn`). Apps keep closed windows alive (e.g. a SwiftUI settings window that still belongs to a Space but isn't drawn); without this check they show up as cards that can't be focused.
+5. **Excluded displays:** `defaults write local.tabswitch excludedDisplays -array "NAME"` (case-insensitive substrings of the display name). Windows centred on such a display are dropped from the list (so they get no card, no capture and no MRU slot), and the panel isn't drawn there. For a display nobody looks at, such as a headless one used by scripted test runs. `ExcludedDisplays.swift`; read on each refresh, no restart.
 
 SkyLight symbols are looked up with `dlsym` at runtime, so no private framework is linked; a missing symbol disables that feature instead of crashing.
 

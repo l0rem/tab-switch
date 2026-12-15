@@ -71,9 +71,10 @@ final class AppController: HotkeyTapDelegate {
         guard !refreshing else { return }
         refreshing = true
         let apps = AXWindowSource.snapshotApps()
+        let excluded = ExcludedDisplays.bounds()
         refreshQueue.async { [source] in
             let t = CFAbsoluteTimeGetCurrent()  // DEBUG-LAG
-            let (windows, elements) = source.enumerate(apps)
+            let (windows, elements) = source.enumerate(apps, excluded: excluded)
             let ms = (CFAbsoluteTimeGetCurrent() - t) * 1000
             if ms > 300 { lagLog(String(format: "enumerate %.1fms (%d windows)", ms, windows.count)) }  // DEBUG-LAG
             DispatchQueue.main.async { self.apply(windows, elements) }

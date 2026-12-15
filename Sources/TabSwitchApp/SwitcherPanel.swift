@@ -130,11 +130,11 @@ final class SwitcherPanel {
         return icon
     }
 
-    /// Every screen by default. `defaults write local.tabswitch allScreens -bool false`
+    /// Every screen by default, minus ExcludedDisplays. `defaults write local.tabswitch allScreens -bool false`
     /// limits it to the active screen (read on each show, no restart needed).
     private static func targetScreens() -> [NSScreen] {
-        if UserDefaults.standard.object(forKey: "allScreens") as? Bool ?? true { return NSScreen.screens }
-        return NSScreen.main.map { [$0] } ?? Array(NSScreen.screens.prefix(1))
+        if UserDefaults.standard.object(forKey: "allScreens") as? Bool ?? true { return ExcludedDisplays.filter(NSScreen.screens) }
+        return NSScreen.main.map { [$0] } ?? Array(ExcludedDisplays.filter(NSScreen.screens).prefix(1))
     }
 
     private static func text(_ w: WindowInfo) -> String { w.title.isEmpty ? w.appName : w.title }
